@@ -44,6 +44,25 @@ test("default config has one mapping action for every supported gesture", () => 
   }
 });
 
+test("default config maps FootCtrlPlus BLE program changes to scenes", () => {
+  validateControllerConfig(config);
+
+  assert.equal(config.ble.deviceName, "FootCtrlPlus");
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(config.ble.pcMappings).map(([program, mapping]) => [program, normalizeMapping(mapping)])),
+    {
+      0: { action: "scene", scene: 0 },
+      1: { action: "scene", scene: 1 },
+      2: { action: "scene", scene: 2 },
+      3: { action: "scene", scene: 3 },
+      4: { action: "scene", scene: 4 },
+      5: { action: "scene", scene: 5 },
+      6: { action: "scene", scene: 6 },
+      7: { action: "scene", scene: 7 },
+    },
+  );
+});
+
 test("default scenes only use documented DelVerb CC numbers on MIDI channel 2", () => {
   validateControllerConfig(config);
 

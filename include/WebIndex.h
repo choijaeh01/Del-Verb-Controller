@@ -192,6 +192,11 @@ static const char WEB_INDEX_HTML[] PROGMEM = R"html(
       <div class="label">Switch Mapping</div>
       <div id="mappings"></div>
       <div class="toolbar">
+        <div class="label" style="margin:0">BLE PC Mapping</div>
+        <button id="addPcMapping">Add</button>
+      </div>
+      <div id="pcMappings"></div>
+      <div class="toolbar">
         <div class="label" style="margin:0">Scenes</div>
         <button id="addScene">Add</button>
       </div>
@@ -234,6 +239,7 @@ static const char WEB_INDEX_HTML[] PROGMEM = R"html(
       [24,"Feedback"],[12,"FS Left"],[13,"FS Right"],[22,"Mix"],[27,"Mod"],
       [28,"Reverb"],[20,"Reverb Bypass"],[15,"Reverb Select"]
     ];
+    const defaultBleName = "FootCtrlPlus";
     let config;
     let selected = 0;
     const $ = (id) => document.getElementById(id);
@@ -264,10 +270,18 @@ static const char WEB_INDEX_HTML[] PROGMEM = R"html(
       return { action: value };
     }
 
+    function ensureBleConfig() {
+      config.ble ||= { deviceName: defaultBleName, pcMappings: {} };
+      config.ble.deviceName ||= defaultBleName;
+      config.ble.pcMappings ||= {};
+    }
+
     function render() {
       $("midiChannel").value = config.midiChannel;
       $("activeLevel").value = String(config.switchActiveLevel ?? 0);
+      ensureBleConfig();
       renderMappings();
+      renderPcMappings();
       renderSceneList();
       renderScene();
     }
@@ -291,6 +305,35 @@ static const char WEB_INDEX_HTML[] PROGMEM = R"html(
       }).join("");
       document.querySelectorAll("[data-gesture]").forEach(select => {
         select.onchange = () => config.mappings[select.dataset.gesture] = valueToMapping(select.value);
+      });
+    }
+
+    function renderPcMappings() {
+      ensureBleConfig();
+      const entries = Object.entries(config.ble.pcMappings).sort((a, b) => Number(a[0]) - Number(b[0]));
+      $("pcMappings").innerHTML = entries.map(([program, mapping]) => {
+        const current = mappingToValue(mapping);
+        return `
+          <div class="mapping">
+            <input data-pc-number="${program}" type="number" min="0" max="127" value="${program}" aria-label="BLE PC">
+            <select data-pc-map="${program}">
+              <option value="none" ${current === "none" ? "selected" : ""}>None</option>
+              ${config.scenes.map((s, i) => `<option value="scene:${i}" ${current === `scene:${i}` ? "selected" : ""}>Scene ${i + 1} - ${escapeHtml(s.name)}</option>`).join("")}
+            </select>
+          </div>`;
+      }).join("");
+      document.querySelectorAll("[data-pc-map]").forEach(select => {
+        select.onchange = () => config.ble.pcMappings[select.dataset.pcMap] = valueToMapping(select.value);
+      });
+      document.querySelectorAll("[data-pc-number]").forEach(input => {
+        input.onchange = () => {
+          const oldProgram = input.dataset.pcNumber;
+          const newProgram = String(Math.max(0, Math.min(127, Number(input.value) || 0)));
+          const mapping = config.ble.pcMappings[oldProgram];
+          delete config.ble.pcMappings[oldProgram];
+          config.ble.pcMappings[newProgram] = mapping || { action: "none" };
+          renderPcMappings();
+        };
       });
     }
 
@@ -334,8 +377,16 @@ static const char WEB_INDEX_HTML[] PROGMEM = R"html(
       config.midiChannel = Number($("midiChannel").value);
       config.switchActiveLevel = Number($("activeLevel").value);
       config.scenes[selected].name = $("sceneName").value.trim() || "Scene";
+      ensureBleConfig();
       for (const [id] of gestures) {
         config.mappings[id] = normalizeMapping(config.mappings[id]);
+      }
+      for (const [program, mapping] of Object.entries(config.ble.pcMappings)) {
+        const clamped = String(Math.max(0, Math.min(127, Number(program) || 0)));
+        if (clamped !== program) {
+          delete config.ble.pcMappings[program];
+        }
+        config.ble.pcMappings[clamped] = normalizeMapping(mapping);
       }
       return config;
     }
@@ -345,6 +396,7 @@ static const char WEB_INDEX_HTML[] PROGMEM = R"html(
       config.scenes[selected].name = $("sceneName").value;
       renderSceneList();
       renderMappings();
+      renderPcMappings();
     };
     $("addStep").onclick = () => {
       config.scenes[selected].steps.push({ cc: 22, value: 64, delayMs: 10 });
@@ -355,6 +407,16 @@ static const char WEB_INDEX_HTML[] PROGMEM = R"html(
       config.scenes.push({ name: "New Scene", steps: [{ cc: 22, value: 64, delayMs: 0 }] });
       selected = config.scenes.length - 1;
       render();
+    };
+    $("addPcMapping").onclick = () => {
+      ensureBleConfig();
+      for (let program = 0; program < 128; program++) {
+        if (!(String(program) in config.ble.pcMappings)) {
+          config.ble.pcMappings[String(program)] = { action: "scene", scene: Math.min(selected, config.scenes.length - 1) };
+          break;
+        }
+      }
+      renderPcMappings();
     };
     $("save").onclick = async () => {
       try {

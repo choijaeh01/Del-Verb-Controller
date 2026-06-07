@@ -45,3 +45,15 @@ test("safe area has a long-press settings panel for switch scene mappings", () =
 test("knob pointer uses a visibly thicker marker", () => {
   assert.match(source, /POINTER_MARK_RADIUS = 4/);
 });
+
+test("firmware shows BLE MIDI status and routes FootCtrlPlus PC and CC messages", () => {
+  assert.match(source, /FootCtrlPlus/);
+  assert.match(source, /03b80e5a-ea5a-11e2-9e96-0800200c9a66/i);
+  assert.match(source, /7772e5db-3868-4112-a1a9-f2669d106bf3/i);
+  assert.match(source, /drawBluetoothIcon/);
+  assert.match(source, /bleMidiConnected/);
+  assert.match(source, /bleMidiStoredAddress/);
+  assert.match(source, /runBleProgramChange/);
+  assert.match(source, /forwardBleControlChange/);
+  assert.match(source, /midiHandler\.sendControlChange\(channel, controller, value\)/);
+});

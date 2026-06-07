@@ -8,6 +8,19 @@ static const char DEFAULT_CONFIG_JSON[] PROGMEM = R"json(
   "deviceName": "DelVerb Ctrl",
   "midiChannel": 2,
   "switchActiveLevel": 0,
+  "ble": {
+    "deviceName": "FootCtrlPlus",
+    "pcMappings": {
+      "0": { "action": "scene", "scene": 0 },
+      "1": { "action": "scene", "scene": 1 },
+      "2": { "action": "scene", "scene": 2 },
+      "3": { "action": "scene", "scene": 3 },
+      "4": { "action": "scene", "scene": 4 },
+      "5": { "action": "scene", "scene": 5 },
+      "6": { "action": "scene", "scene": 6 },
+      "7": { "action": "scene", "scene": 7 }
+    }
+  },
   "mappings": {
     "di0_single": { "action": "scene", "scene": 0 },
     "di0_double": { "action": "scene", "scene": 1 },

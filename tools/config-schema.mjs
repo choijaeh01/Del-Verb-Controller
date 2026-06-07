@@ -68,6 +68,8 @@ export function validateControllerConfig(config) {
     }
   }
 
+  validateBleConfig(config.ble, config.scenes.length);
+
   for (const [index, scene] of config.scenes.entries()) {
     validateScene(scene, index);
   }
@@ -94,6 +96,24 @@ function validateScene(scene, index) {
     }
     if (!Number.isInteger(step.delayMs) || step.delayMs < 0 || step.delayMs > 5000) {
       throw new Error(`scene ${index} step ${stepIndex} delayMs must be 0-5000`);
+    }
+  }
+}
+
+function validateBleConfig(ble, sceneCount) {
+  if (ble === undefined) return;
+  assertObject(ble, "ble");
+  if (typeof ble.deviceName !== "string" || ble.deviceName.trim().length === 0 || ble.deviceName.length > 31) {
+    throw new Error("ble.deviceName must be a 1-31 character string");
+  }
+  assertObject(ble.pcMappings, "ble.pcMappings");
+  for (const [program, mappingValue] of Object.entries(ble.pcMappings)) {
+    if (!/^(?:[0-9]|[1-9][0-9]|1[01][0-9]|12[0-7])$/.test(program)) {
+      throw new Error(`invalid BLE program ${program}`);
+    }
+    const mapping = normalizeMapping(mappingValue);
+    if (mapping.action === "scene" && (mapping.scene < 0 || mapping.scene >= sceneCount)) {
+      throw new Error(`BLE program ${program} points to invalid scene ${mapping.scene}`);
     }
   }
 }

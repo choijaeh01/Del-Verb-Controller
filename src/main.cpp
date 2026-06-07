@@ -10,6 +10,20 @@
 #include <esp_io_expander.hpp>
 #include <math.h>
 
+#ifndef DELVERB_ENABLE_BLE_MIDI
+#define DELVERB_ENABLE_BLE_MIDI 0
+#endif
+
+#if DELVERB_ENABLE_BLE_MIDI
+#include <BLEAdvertisedDevice.h>
+#include <BLEClient.h>
+#include <BLEDevice.h>
+#include <BLERemoteCharacteristic.h>
+#include <BLERemoteService.h>
+#include <BLEScan.h>
+#include <BLEUtils.h>
+#endif
+
 #if DELVERB_ENABLE_DISPLAY
 #include <esp_display_panel.hpp>
 #endif
@@ -37,6 +51,11 @@ constexpr uint8_t INPUT_LOG_CAPACITY = 96;
 constexpr uint8_t SCENE_HISTORY_CAPACITY = 16;
 constexpr char AP_SSID[] = "DelVerb-Ctrl";
 constexpr char AP_PASS[] = "delverbctrl";
+constexpr char BLE_MIDI_TARGET_NAME[] = "FootCtrlPlus";
+constexpr char BLE_MIDI_SERVICE_UUID[] = "03b80e5a-ea5a-11e2-9e96-0800200c9a66";
+constexpr char BLE_MIDI_CHARACTERISTIC_UUID[] = "7772e5db-3868-4112-a1a9-f2669d106bf3";
+constexpr uint32_t BLE_SCAN_INTERVAL_MS = 5000;
+constexpr uint32_t BLE_SCAN_SECONDS = 2;
 
 const char *GESTURES[] = {
     "di0_single",
@@ -90,6 +109,21 @@ int sceneHistory[SCENE_HISTORY_CAPACITY];
 uint8_t sceneHistoryCount = 0;
 int8_t sceneHistoryCursor = -1;
 int lastSceneIndex = -1;
+bool bleMidiReady = false;
+bool bleMidiConnected = false;
+bool bleMidiHasStoredDevice = false;
+bool bleMidiScanning = false;
+bool bleMidiCandidateFound = false;
+String bleMidiStoredAddress = "";
+String bleMidiCandidateAddress = "";
+String bleMidiConnectedAddress = "";
+String bleMidiDeviceName = "-";
+uint32_t lastBleScanAt = 0;
+
+#if DELVERB_ENABLE_BLE_MIDI
+BLEClient *bleMidiClient = nullptr;
+esp_ble_addr_type_t bleMidiCandidateAddressType = BLE_ADDR_TYPE_PUBLIC;
+#endif
 
 String previousSceneHint();
 String nextSceneHint();
@@ -97,6 +131,9 @@ String sceneNameForIndex(int sceneIndex);
 void paintStatus(bool force);
 void persistConfig();
 bool inRect(int x, int y, int left, int top, int right, int bottom);
+bool runPreviousScene(const char *source);
+bool runNextScene(const char *source);
+bool runScene(int sceneIndex, const char *source);
 
 #if DELVERB_ENABLE_DISPLAY
 esp_panel::board::Board *panelBoard = nullptr;
@@ -213,6 +250,42 @@ bool validateMapping(JsonVariantConst mappedScene, const char *gesture, int scen
     return false;
 }
 
+bool validateBleConfig(JsonVariantConst ble, int sceneTotal, String &error)
+{
+    if (ble.isNull()) {
+        return true;
+    }
+    if (!ble.is<JsonObjectConst>()) {
+        error = "ble must be an object";
+        return false;
+    }
+
+    JsonObjectConst obj = ble.as<JsonObjectConst>();
+    const char *deviceName = obj["deviceName"] | "";
+    if (strlen(deviceName) == 0 || strlen(deviceName) > 31) {
+        error = "ble.deviceName must be 1-31 chars";
+        return false;
+    }
+
+    JsonObjectConst pcMappings = obj["pcMappings"];
+    if (pcMappings.isNull()) {
+        return true;
+    }
+    for (JsonPairConst kv : pcMappings) {
+        const char *key = kv.key().c_str();
+        char *end = nullptr;
+        long program = strtol(key, &end, 10);
+        if (key[0] == '\0' || end == nullptr || *end != '\0' || program < 0 || program > 127) {
+            error = String("invalid BLE program ") + key;
+            return false;
+        }
+        if (!validateMapping(kv.value(), key, sceneTotal, error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool validateConfig(JsonVariantConst root, String &error)
 {
     if (!root.is<JsonObjectConst>()) {
@@ -251,6 +324,10 @@ bool validateConfig(JsonVariantConst root, String &error)
         if (!validateMapping(mappedScene, GESTURES[i], static_cast<int>(scenes.size()), error)) {
             return false;
         }
+    }
+
+    if (!validateBleConfig(root["ble"], static_cast<int>(scenes.size()), error)) {
+        return false;
     }
 
     for (int sceneIndex = 0; sceneIndex < static_cast<int>(scenes.size()); sceneIndex++) {
@@ -724,6 +801,44 @@ void drawSettingsIcon(uint16_t red, uint16_t text, uint16_t cream)
     fillCircle(cx + 5, cy + 4, 4, red);
 }
 
+void drawMiniLine(int x0, int y0, int x1, int y1, uint16_t color)
+{
+    int dx = abs(x1 - x0);
+    int sx = x0 < x1 ? 1 : -1;
+    int dy = -abs(y1 - y0);
+    int sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    while (true) {
+        fillCircle(x0, y0, 1, color);
+        if (x0 == x1 && y0 == y1) {
+            break;
+        }
+        int e2 = 2 * err;
+        if (e2 >= dy) {
+            err += dy;
+            x0 += sx;
+        }
+        if (e2 <= dx) {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
+void drawBluetoothIcon(uint16_t color, uint16_t cream)
+{
+    int cx = 42;
+    int cy = 36;
+    fillCircle(cx, cy, 16, cream);
+    drawMiniLine(cx, cy - 13, cx, cy + 13, color);
+    drawMiniLine(cx, cy - 13, cx + 10, cy - 4, color);
+    drawMiniLine(cx + 10, cy - 4, cx, cy + 4, color);
+    drawMiniLine(cx, cy + 4, cx + 10, cy + 13, color);
+    drawMiniLine(cx + 10, cy + 13, cx, cy - 4, color);
+    drawMiniLine(cx - 10, cy - 8, cx + 6, cy + 7, color);
+    drawMiniLine(cx - 10, cy + 8, cx + 6, cy - 7, color);
+}
+
 const char *gestureDisplayName(int index)
 {
     switch (index) {
@@ -944,6 +1059,7 @@ void paintStatus(bool force = false)
     const uint16_t ringValue = red;
     const uint16_t warn = rgb565(170, 0, 18);
     const uint16_t cream = rgb565(255, 249, 240);
+    const uint16_t blue = rgb565(0, 88, 255);
 
     for (int i = 0; i < SAFE_W * SAFE_H; i++) {
         safeBuffer[i] = bg;
@@ -952,6 +1068,7 @@ void paintStatus(bool force = false)
     fillRect(16, 16, SAFE_W - 32, SAFE_H - 32, inset);
 
     drawCenteredTextBoldFit(SAFE_W / 2, 25, lastSceneName.substring(0, 20), red, 4, SAFE_W - 50, 2);
+    drawBluetoothIcon(bleMidiConnected ? blue : ringTrack, cream);
     drawSettingsIcon(red, text, cream);
 
     drawKnob(82, 112, "DELAY", 23, 43, brown, ringTrack, ringValue, text);
@@ -1523,6 +1640,284 @@ bool runGesture(const char *gesture)
     return false;
 }
 
+bool runBleProgramChange(uint8_t channel, uint8_t program)
+{
+    char key[4];
+    snprintf(key, sizeof(key), "%u", static_cast<unsigned>(program));
+    lastGesture = String("BLE PC ") + String(program);
+    lastError = "";
+
+    JsonVariant mapped = configDoc["ble"]["pcMappings"][key];
+    if (mapped.isNull()) {
+        paintStatus(true);
+        return true;
+    }
+    if (mapped.is<int>()) {
+        return runScene(mapped.as<int>(), "ble_pc");
+    }
+    if (!mapped.is<JsonObject>()) {
+        lastError = String("bad BLE PC map ") + key;
+        paintStatus(true);
+        return false;
+    }
+
+    JsonObject mapping = mapped.as<JsonObject>();
+    const char *action = mapping["action"] | "";
+    if (strcmp(action, "none") == 0) {
+        paintStatus(true);
+        return true;
+    }
+    if (strcmp(action, "previous") == 0) {
+        return runPreviousScene("ble_pc");
+    }
+    if (strcmp(action, "next") == 0) {
+        return runNextScene("ble_pc");
+    }
+    if (strcmp(action, "scene") == 0) {
+        return runScene(mapping["scene"] | -1, "ble_pc");
+    }
+
+    lastError = String("bad BLE PC action ") + action;
+    paintStatus(true);
+    return false;
+}
+
+void forwardBleControlChange(uint8_t channel, uint8_t controller, uint8_t value)
+{
+    midiHandler.sendControlChange(channel, controller, value);
+    if (channel == midiChannel() && controller < 128) {
+        lastCcValues[controller] = value;
+    }
+    lastGesture = String("BLE CC ") + String(controller);
+    lastError = "";
+    paintStatus(true);
+}
+
+int bleMidiMessageLength(uint8_t status)
+{
+    uint8_t type = status & 0xF0;
+    if (type == 0xC0 || type == 0xD0) {
+        return 2;
+    }
+    if (type >= 0x80 && type <= 0xE0) {
+        return 3;
+    }
+    return 0;
+}
+
+void handleBleMidiMessage(const uint8_t *message, int length)
+{
+    if (length <= 0) {
+        return;
+    }
+    uint8_t status = message[0];
+    uint8_t channel = (status & 0x0F) + 1;
+    switch (status & 0xF0) {
+    case 0xB0:
+        if (length >= 3) {
+            forwardBleControlChange(channel, message[1], message[2]);
+        }
+        break;
+    case 0xC0:
+        if (length >= 2) {
+            runBleProgramChange(channel, message[1]);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+void processBleMidiPacket(const uint8_t *data, size_t length)
+{
+    if (data == nullptr || length < 2 || (data[0] & 0x80) == 0) {
+        return;
+    }
+
+    size_t i = 1;
+    uint8_t runningStatus = 0;
+    while (i < length) {
+        if (data[i] & 0x80) {
+            i++;
+            if (i >= length) {
+                break;
+            }
+        }
+
+        uint8_t status = data[i];
+        if (status & 0x80) {
+            runningStatus = status;
+            i++;
+        } else if (runningStatus != 0) {
+            status = runningStatus;
+        } else {
+            i++;
+            continue;
+        }
+
+        int messageLength = bleMidiMessageLength(status);
+        if (messageLength == 0 || i + static_cast<size_t>(messageLength - 1) > length) {
+            break;
+        }
+
+        uint8_t message[3] = {status, 0, 0};
+        int copied = 1;
+        while (copied < messageLength && i < length && (data[i] & 0x80) == 0) {
+            message[copied++] = data[i++];
+        }
+        if (copied == messageLength) {
+            handleBleMidiMessage(message, messageLength);
+        }
+    }
+}
+
+#if DELVERB_ENABLE_BLE_MIDI
+void onBleMidiNotify(BLERemoteCharacteristic *, uint8_t *data, size_t length, bool)
+{
+    processBleMidiPacket(data, length);
+}
+
+class BleMidiClientCallbacks : public BLEClientCallbacks {
+public:
+    void onConnect(BLEClient *) override {}
+
+    void onDisconnect(BLEClient *) override
+    {
+        bleMidiConnected = false;
+        bleMidiDeviceName = "-";
+        paintStatus(true);
+    }
+};
+
+class FootCtrlPlusAdvertisedCallbacks : public BLEAdvertisedDeviceCallbacks {
+public:
+    void onResult(BLEAdvertisedDevice advertisedDevice) override
+    {
+        if (bleMidiCandidateFound) {
+            return;
+        }
+
+        String address = advertisedDevice.getAddress().toString();
+        if (bleMidiHasStoredDevice) {
+            if (!address.equalsIgnoreCase(bleMidiStoredAddress)) {
+                return;
+            }
+        } else {
+            const char *targetName = configDoc["ble"]["deviceName"] | BLE_MIDI_TARGET_NAME;
+            if (!advertisedDevice.haveName() || advertisedDevice.getName() != targetName) {
+                return;
+            }
+        }
+
+        if (advertisedDevice.haveServiceUUID() && !advertisedDevice.isAdvertisingService(BLEUUID(BLE_MIDI_SERVICE_UUID))) {
+            return;
+        }
+
+        bleMidiCandidateAddress = address;
+        bleMidiCandidateAddressType = advertisedDevice.getAddressType();
+        bleMidiDeviceName = advertisedDevice.haveName() ? advertisedDevice.getName() : BLE_MIDI_TARGET_NAME;
+        bleMidiCandidateFound = true;
+        if (advertisedDevice.getScan() != nullptr) {
+            advertisedDevice.getScan()->stop();
+        }
+    }
+};
+
+BleMidiClientCallbacks bleMidiClientCallbacks;
+FootCtrlPlusAdvertisedCallbacks footCtrlPlusAdvertisedCallbacks;
+
+bool connectBleMidiCandidate()
+{
+    if (bleMidiCandidateAddress.length() == 0) {
+        return false;
+    }
+    if (bleMidiClient == nullptr) {
+        bleMidiClient = BLEDevice::createClient();
+        bleMidiClient->setClientCallbacks(&bleMidiClientCallbacks);
+    } else if (bleMidiClient->isConnected()) {
+        bleMidiClient->disconnect();
+    }
+
+    if (!bleMidiClient->connect(BLEAddress(bleMidiCandidateAddress), bleMidiCandidateAddressType, 7000)) {
+        bleMidiConnected = false;
+        return false;
+    }
+    bleMidiClient->setMTU(64);
+
+    BLERemoteService *service = bleMidiClient->getService(BLEUUID(BLE_MIDI_SERVICE_UUID));
+    if (service == nullptr) {
+        bleMidiClient->disconnect();
+        return false;
+    }
+    BLERemoteCharacteristic *characteristic = service->getCharacteristic(BLEUUID(BLE_MIDI_CHARACTERISTIC_UUID));
+    if (characteristic == nullptr || !characteristic->canNotify()) {
+        bleMidiClient->disconnect();
+        return false;
+    }
+
+    characteristic->registerForNotify(onBleMidiNotify, true);
+    bleMidiConnected = true;
+    bleMidiConnectedAddress = bleMidiCandidateAddress;
+    if (!bleMidiHasStoredDevice) {
+        prefs.putString("bleMidiAddr", bleMidiCandidateAddress);
+        bleMidiStoredAddress = bleMidiCandidateAddress;
+        bleMidiHasStoredDevice = true;
+    }
+    lastError = "";
+    paintStatus(true);
+    return true;
+}
+
+void initBleMidi()
+{
+    bleMidiStoredAddress = prefs.getString("bleMidiAddr", "");
+    bleMidiHasStoredDevice = bleMidiStoredAddress.length() > 0;
+    BLEDevice::init("DelVerbCtrl");
+    BLEDevice::setMTU(64);
+    bleMidiReady = true;
+}
+
+void pollBleMidi()
+{
+    if (!bleMidiReady) {
+        return;
+    }
+    if (bleMidiClient != nullptr && bleMidiConnected && !bleMidiClient->isConnected()) {
+        bleMidiConnected = false;
+        bleMidiDeviceName = "-";
+        paintStatus(true);
+    }
+    if (bleMidiConnected) {
+        return;
+    }
+
+    uint32_t now = millis();
+    if (lastBleScanAt != 0 && (now - lastBleScanAt) < BLE_SCAN_INTERVAL_MS) {
+        return;
+    }
+    lastBleScanAt = now;
+    bleMidiCandidateFound = false;
+    bleMidiCandidateAddress = "";
+    bleMidiScanning = true;
+
+    BLEScan *scan = BLEDevice::getScan();
+    scan->setAdvertisedDeviceCallbacks(&footCtrlPlusAdvertisedCallbacks, false);
+    scan->setActiveScan(true);
+    scan->setInterval(96);
+    scan->setWindow(48);
+    scan->start(BLE_SCAN_SECONDS, false);
+    scan->clearResults();
+    bleMidiScanning = false;
+
+    if (bleMidiCandidateFound) {
+        connectBleMidiCandidate();
+    }
+}
+#else
+void initBleMidi() {}
+void pollBleMidi() {}
+#endif
+
 void handleGestureInput(GestureInput &gi, bool level)
 {
     uint32_t now = millis();
@@ -1707,6 +2102,21 @@ void sendInputStateResponse()
     appendGestureInputStateJson(out, di1);
     out += ",\"bothActive\":";
     appendJsonBool(out, bothActive);
+    out += ",\"bleMidi\":{\"ready\":";
+    appendJsonBool(out, bleMidiReady);
+    out += ",\"connected\":";
+    appendJsonBool(out, bleMidiConnected);
+    out += ",\"paired\":";
+    appendJsonBool(out, bleMidiHasStoredDevice);
+    out += ",\"scanning\":";
+    appendJsonBool(out, bleMidiScanning);
+    out += ",\"deviceName\":";
+    appendJsonString(out, bleMidiDeviceName.c_str());
+    out += ",\"storedAddress\":";
+    appendJsonString(out, bleMidiStoredAddress.c_str());
+    out += ",\"connectedAddress\":";
+    appendJsonString(out, bleMidiConnectedAddress.c_str());
+    out += "}";
     out += ",\"firstDownAt\":";
     out += firstDownAt;
     out += ",\"lastGesture\":";
@@ -2273,6 +2683,7 @@ void setup()
     initDisplay();
     initSwitchInputs();
     initMidi();
+    initBleMidi();
 
     Serial.print("Web UI: http://");
     Serial.println(WiFi.softAPIP());
@@ -2284,6 +2695,7 @@ void loop()
     server.handleClient();
     midiHandler.task();
     pollSwitches();
+    pollBleMidi();
     pollTouch();
     paintStatus(false);
     delay(3);

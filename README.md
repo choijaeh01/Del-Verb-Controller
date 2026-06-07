@@ -10,11 +10,14 @@ Minimal firmware for a Waveshare ESP32-S3-Touch-LCD-4.3B used as a USB MIDI host
 - Reads footswitches on CH422G `DI0` / `DI1` (`EXIO0` / `EXIO5`).
 - Detects `di0_single`, `di0_double`, `di0_long`, `di1_single`, `di1_double`, `di1_long`, and `both_press`.
 - Lets each gesture run a scene, do nothing, go to the previous sent scene, or go to the next sent scene.
+- Connects to one saved BLE MIDI controller named `FootCtrlPlus`.
+- Maps BLE MIDI Program Change messages to scenes and passes BLE MIDI Control Change messages through to the DelVerb.
 - Imports and exports the complete JSON config from the web UI.
 - Displays the last sent scene, current CC-derived knob values, and selected delay/reverb algorithms in the right 3/5 safe area of the 800x480 LCD.
 - Lets the LCD safe-area knobs be opened by touch, edited with a popup slider, then saved back to the scene or cancelled.
 - Shows adjacent scene names on the bottom left/right safe-area row and lets that row switch to the adjacent scene.
 - Opens a touch settings panel from the upper-right icon with a long press for switch-to-scene mappings.
+- Shows a small Bluetooth icon at the safe-area top left; it turns blue when the saved BLE controller is connected.
 - Normalizes DelVerb scene MIDI ordering so CC 14/15 come first with 110ms delay and other CCs use at least 50ms delay.
 
 ## Build And Upload
@@ -37,6 +40,12 @@ After upload, the PC serial port can disappear because the firmware switches the
 5. Edit scenes, assign them to gestures, and press `Save`.
 
 The web UI can also run the selected scene immediately with `Run Scene`. `Import` loads a JSON config file and validates it on the controller. `Export` downloads the current scenes and mappings. Gesture mappings support `None`, `Previous Scene`, `Next Scene`, and a specific scene.
+
+## BLE MIDI
+
+The firmware scans for a BLE MIDI controller named `FootCtrlPlus`. If no BLE controller has been saved yet, the first matching device is connected and its address is stored in NVS. After that, automatic reconnection only accepts that saved address.
+
+The web UI's `BLE PC Mapping` section maps Program Change numbers to scenes. Control Change messages received over BLE are forwarded unchanged to USB MIDI, preserving the received MIDI channel, controller number, and value. Use `/api/input-state` to inspect `bleMidi.ready`, `bleMidi.connected`, `bleMidi.paired`, and the stored address.
 
 ## Touch Editing
 
